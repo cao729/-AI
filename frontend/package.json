@@ -1,0 +1,9 @@
+{
+  "name": "agentlaw-web",
+  "private": true,
+  "type": "module",
+  "scripts": {"dev": "vite", "build": "tsc --noEmit && vite build"},
+  "dependencies": {"antd": "^5.27.0", "@ant-design/icons": "^5.6.1", "react": "^19.1.0", "react-dom": "^19.1.0"},
+  "devDependencies": {"@types/react": "^19.1.0", "@types/react-dom": "^19.1.0", "typescript": "^5.8.3", "vite": "^6.3.6"}
+}
+

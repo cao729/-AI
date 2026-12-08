@@ -1,0 +1,143 @@
+name: agentlaw
+services:
+  db:
+    image: registry-1.docker.io/pgvector/pgvector:0.8.2-pg16
+    environment:
+      POSTGRES_USER: migration
+      POSTGRES_PASSWORD: ${DB_OWNER_PASSWORD:-local_migration}
+      POSTGRES_DB: agentlaw
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U migration -d agentlaw"]
+      interval: 3s
+      retries: 25
+  redis:
+    image: redis:7-alpine
+  rabbit:
+    image: registry-1.docker.io/library/rabbitmq:4-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: agentlaw
+      RABBITMQ_DEFAULT_PASS: ${RABBIT_PASSWORD:-local_rabbit}
+    volumes:
+      - rabbit:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      retries: 20
+  storage:
+    image: ${MINIO_IMAGE:-minio/minio:RELEASE.2023-03-20T20-16-18Z}
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: ${S3_USER:-agentlaw}
+      MINIO_ROOT_PASSWORD: ${S3_PASSWORD:-local_storage}
+    volumes:
+      - objects:/data
+  migrate:
+    build: ./backend
+    command: python -m app.migrate
+    environment:
+      OWNER_URL: postgresql+psycopg://migration:${DB_OWNER_PASSWORD:-local_migration}@db/agentlaw
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-local_application}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    depends_on:
+      db: { condition: service_healthy }
+  api:
+    build: ./backend
+    environment: &app_env
+      DATABASE_URL: postgresql+psycopg://agentlaw:${APP_DB_PASSWORD:-local_application}@db/agentlaw
+      REDIS_URL: redis://redis:6379
+      AMQP_URL: amqp://agentlaw:${RABBIT_PASSWORD:-local_rabbit}@rabbit:5672/%2F
+      S3_URL: ${S3_URL:-http://storage:9000}
+      S3_BUCKET: ${S3_BUCKET:-agentlaw-private}
+      S3_USER: ${S3_USER:-agentlaw}
+      S3_PASSWORD: ${S3_PASSWORD:-local_storage}
+      DELETION_JOURNAL_DIR: /deletion-journal
+      PARSER_MODE: ${PARSER_MODE:-demo}
+      RAG_MODE: ${RAG_MODE:-demo}
+      LLM_MODE: ${LLM_MODE:-demo}
+      APP_ORIGIN: ${APP_ORIGIN:-http://localhost:8080}
+      ZHIPU_API_KEY: ${ZHIPU_API_KEY:-}
+      ZHIPU_BASE_URL: ${ZHIPU_BASE_URL:-https://open.bigmodel.cn/api/paas/v4}
+      ZHIPU_MODEL: ${ZHIPU_MODEL:-glm-4.7-flash}
+      ZHIPU_FREE_ONLY_CONFIRMED: ${ZHIPU_FREE_ONLY_CONFIRMED:-0}
+      MINERU_API_URL: ${MINERU_API_URL:-http://mineru:8000}
+      MINERU_API_KEY: ${MINERU_API_KEY:-}
+      MINERU_TIER: ${MINERU_TIER:-basic}
+      MINERU_TASK_TIMEOUT_SECONDS: ${MINERU_TASK_TIMEOUT_SECONDS:-900}
+      EMBEDDING_URL: ${EMBEDDING_URL:-http://embedding:8000}
+    volumes:
+      - deletion_journal:/deletion-journal
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_started }
+      storage: { condition: service_started }
+  worker:
+    build: ./backend
+    command: python -m app.worker
+    environment: *app_env
+    volumes:
+      - deletion_journal:/deletion-journal
+    depends_on:
+      api: { condition: service_started }
+      rabbit: { condition: service_healthy }
+  embedding:
+    profiles: ["bge"]
+    build: ./embedding
+    volumes:
+      - ${BGE_MODEL_PATH:-D:/bge/bge-m3}:/model:ro
+      - models:/cache
+    environment:
+      EMBEDDING_MODEL_PATH: /model
+      HF_HOME: /cache
+  mineru:
+    profiles: ["mineru"]
+    build: ./mineru
+    environment:
+      MINERU_HOME: /models
+      MINERU_MODEL_SOURCE: ${MINERU_MODEL_SOURCE:-modelscope}
+      MINERU_MODEL_SMALL_BACKEND: onnx
+      MINERU_MODEL_ONNX_DEVICE: ${MINERU_MODEL_ONNX_DEVICE:-cpu}
+    volumes:
+      - mineru_models:/models
+  web:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8080}:80"
+    depends_on: [api]
+  backup:
+    profiles: ["backup"]
+    build:
+      context: .
+      dockerfile: ops/backup/Dockerfile
+    environment:
+      PGHOST: db
+      PGPORT: 5432
+      PGUSER: migration
+      PGPASSWORD: ${DB_OWNER_PASSWORD:-local_migration}
+      PGDATABASE: agentlaw
+      S3_URL: ${S3_URL:-http://storage:9000}
+      S3_BUCKET: ${S3_BUCKET:-agentlaw-private}
+      S3_USER: ${S3_USER:-agentlaw}
+      S3_PASSWORD: ${S3_PASSWORD:-local_storage}
+      BACKUP_DIR: /backups
+      DELETION_JOURNAL_DIR: /deletion-journal
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-30}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+    volumes:
+      - backups:/backups
+      - deletion_journal:/deletion-journal
+    depends_on:
+      db: { condition: service_healthy }
+      storage: { condition: service_started }
+    command: ["python3", "/app/backup.py", "schedule"]
+volumes:
+  database:
+  rabbit:
+  objects:
+  models:
+  mineru_models:
+  backups:
+  deletion_journal:
+
