@@ -60,7 +60,7 @@ services:
       APP_ORIGIN: ${APP_ORIGIN:-http://localhost:8080}
       ZHIPU_API_KEY: ${ZHIPU_API_KEY:-}
       ZHIPU_BASE_URL: ${ZHIPU_BASE_URL:-https://open.bigmodel.cn/api/paas/v4}
-      ZHIPU_MODEL: ${ZHIPU_MODEL:-glm-4.7-flash}
+      ZHIPU_MODEL: ${ZHIPU_MODEL:-glm-4.5-flash}
       ZHIPU_FREE_ONLY_CONFIRMED: ${ZHIPU_FREE_ONLY_CONFIRMED:-0}
       MINERU_API_URL: ${MINERU_API_URL:-http://mineru:8000}
       MINERU_API_KEY: ${MINERU_API_KEY:-}

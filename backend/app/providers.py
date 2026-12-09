@@ -270,7 +270,30 @@ def zhipu_chat(endpoint, model, messages, max_tokens):
     if response.status_code == 403:
         raise ServiceError("智谱模型服务拒绝了请求，可能是额度或模型权限不可用，请联系管理员")
     if response.status_code == 429:
-        raise ServiceError("智谱模型请求受限（HTTP 429），请检查智谱账户额度和模型并发权益后重试")
+        provider_reason = ""
+        code = ""
+        try:
+            error_data = response.json().get("error", {})
+            if isinstance(error_data, dict):
+                code = str(error_data.get("code", "")).strip()
+                message = " ".join(str(error_data.get("message", "")).split())[:180]
+                if code or message:
+                    provider_reason = f"智谱返回：{message or '请求受限'}" + (f"（错误码 {code}）" if code else "")
+        except (ValueError, AttributeError, TypeError):
+            pass
+        retry_after = response.headers.get("Retry-After", "").strip()
+        if retry_after.isdigit():
+            retry_hint = f"；智谱建议 {retry_after} 秒后再试"
+        else:
+            retry_hint = "；请勿连续点击重试，先核对账户剩余额度和当前模型并发限制"
+        if code == "1305":
+            if not retry_after.isdigit():
+                retry_hint = "；这是智谱侧临时繁忙，请稍后再手动重试"
+            raise ServiceError(f"智谱模型 {model} 当前访问量过大（错误码 1305）{retry_hint}")
+        detail = f"智谱模型请求受限（HTTP 429，模型 {model}）"
+        if provider_reason:
+            detail += f"：{provider_reason}"
+        raise ServiceError(detail + retry_hint)
     if response.status_code >= 500:
         raise ServiceError(f"智谱模型服务暂时异常（HTTP {response.status_code}），请稍后重试")
     if response.is_error:
@@ -295,7 +318,7 @@ def generate(item, sections, still_active, record_usage):
         raise ServiceError("不支持的模型服务配置")
     if os.getenv("ZHIPU_FREE_ONLY_CONFIRMED") != "1" or not os.getenv("ZHIPU_API_KEY"):
         raise ServiceError("智谱 API Key 未配置，或免费额度用完即停尚未确认")
-    model = os.getenv("ZHIPU_MODEL", "glm-4.7-flash")
+    model = os.getenv("ZHIPU_MODEL", "glm-4.5-flash")
     endpoint = os.getenv("ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4").rstrip("/") + "/chat/completions"
     findings = []
     seen = set()

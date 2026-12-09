@@ -1,7 +1,10 @@
 import json
+import io
 import logging
 import os
 import time
+import zipfile
+from datetime import datetime, timezone
 
 import pika
 
@@ -154,6 +157,72 @@ def export_job(entry):
             run(db, "UPDATE exports SET state='failed' WHERE id=:id", id=id_)
 
 
+def tenant_export_job(entry):
+    tenant, export_id = entry["tenant_id"], entry["target"]
+    try:
+        with tx(tenant) as db:
+            request = one(db, "SELECT * FROM tenant_data_exports WHERE id=:id FOR UPDATE", id=export_id)
+            if not request or request["state"] != "queued":
+                return
+            if request["expires_at"] <= datetime.now(timezone.utc):
+                run(db, "UPDATE tenant_data_exports SET state='expired' WHERE id=:id", id=export_id)
+                return
+            tenant_record = one(db, "SELECT id,name FROM tenants WHERE id=:id", id=tenant)
+            members = rows(db, """SELECT id,email,role,tenant_admin,active
+                                  FROM users WHERE tenant_id=:tenant ORDER BY email""", tenant=tenant)
+            reviews = rows(db, """SELECT id,owner,title,category,state,goal,counterparty,background,scope,
+                                filename,object_key,fingerprint,page_count,source,sections,findings,analysis,prior_id,
+                                created_at,completed_at,expires_at
+                                FROM reviews WHERE tenant_id=:tenant ORDER BY created_at""", tenant=tenant)
+            rules = rows(db, """SELECT id,name,content,category,version,url,issuer,reference,replaces,
+                              active,created_by,source_filename,source_sha256
+                              FROM knowledge WHERE tenant_id=:tenant ORDER BY created_by,name""", tenant=tenant)
+            usage = rows(db, """SELECT target,period,kind,reserved,units,estimated,actual,tokens_in,tokens_out
+                               FROM usage WHERE tenant_id=:tenant ORDER BY period,kind""", tenant=tenant)
+            audit_rows = rows(db, """SELECT actor,action,target,created_at FROM audit
+                                    WHERE tenant_id=:tenant ORDER BY id""", tenant=tenant)
+            reports_rows = rows(db, """SELECT id,review_id,format,state FROM exports
+                                     WHERE tenant_id=:tenant AND state='ready'""", tenant=tenant)
+            originals = [(item["id"], item["filename"] or "contract", files.get(item["object_key"]))
+                         for item in reviews if item["object_key"]]
+            reports_data = [(f"{item['review_id']}/{item['id']}.{item['format']}",
+                             files.get(f"{tenant}/{item['review_id']}/{item['id']}"))
+                            for item in reports_rows]
+
+        manifest_reviews = []
+        for item in reviews:
+            record = {key: value for key, value in item.items() if key != "object_key"}
+            if item["object_key"]:
+                suffix = ".pdf" if (item["filename"] or "").lower().endswith(".pdf") else ".docx"
+                record["original_export_path"] = f"originals/{item['id']}{suffix}"
+            manifest_reviews.append(record)
+        manifest = {"tenant": tenant_record, "members": members, "reviews": manifest_reviews,
+                    "internal_rules": rules, "usage": usage, "audit_events": audit_rows,
+                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                    "scope": "tenant metadata, contract originals and derived data, reports, rules, usage and audit metadata"}
+        archive_buffer = io.BytesIO()
+        with zipfile.ZipFile(archive_buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("data.json", json.dumps(manifest, ensure_ascii=False, default=str, indent=2))
+            for review_id, filename, data in originals:
+                suffix = ".pdf" if filename.lower().endswith(".pdf") else ".docx"
+                archive.writestr(f"originals/{review_id}{suffix}", data)
+            for filename, data in reports_data:
+                archive.writestr(f"reports/{filename}", data)
+        object_key = f"{tenant}/tenant-exports/{export_id}.zip"
+        files.put(object_key, archive_buffer.getvalue())
+        with tx(tenant) as db:
+            updated = run(db, """UPDATE tenant_data_exports SET state='ready',object_key=:key
+                                WHERE id=:id AND state='queued' AND expires_at>now()""",
+                          key=object_key, id=export_id).rowcount
+        if not updated:
+            files.delete(object_key)
+    except Exception as error:
+        log.warning("tenant export failed id=%s exception=%s", export_id, type(error).__name__)
+        with tx(tenant) as db:
+            run(db, """UPDATE tenant_data_exports SET state='failed',error='导出生成失败，请重试'
+                       WHERE id=:id AND state='queued'""", id=export_id)
+
+
 def delete_job(entry):
     tenant, target = entry["tenant_id"], entry["target"]
     with tx(tenant) as db:
@@ -181,17 +250,31 @@ def index_job(entry):
         providers.index_knowledge(tenant, entry["target"], item["content"])
 
 
-handlers = {"review": review_job, "export": export_job, "delete": delete_job, "index": index_job}
+handlers = {"review": review_job, "export": export_job, "tenant_export": tenant_export_job,
+            "delete": delete_job, "index": index_job}
 
 
 def maintenance():
+    expired_exports = []
     with tx(platform=True) as db:
         tenants = rows(db, "SELECT id FROM tenants")
+        expired_exports = rows(db, """SELECT id,tenant_id,object_key FROM tenant_data_exports
+                                      WHERE expires_at<=now() AND state IN ('queued','ready')""")
         run(db, "DELETE FROM sessions WHERE expires_at<=now()")
         run(db, "DELETE FROM auth_links WHERE expires_at<now()-interval '7 days'")
         run(db, "DELETE FROM audit WHERE created_at<now()-interval '180 days'")
         run(db, """DELETE FROM usage WHERE reserved=0 AND period <
                    to_char(now() AT TIME ZONE 'Asia/Shanghai'-interval '180 days','YYYY-MM')""")
+        run(db, "DELETE FROM tenant_data_exports WHERE expires_at<now()-interval '180 days'")
+    for export in expired_exports:
+        if export["object_key"]:
+            try:
+                files.delete(export["object_key"])
+            except Exception:
+                log.warning("expired tenant export cleanup failed id=%s", export["id"])
+        with tx(export["tenant_id"]) as db:
+            run(db, """UPDATE tenant_data_exports SET state='expired',object_key=NULL
+                       WHERE id=:id""", id=export["id"])
     for tenant in tenants:
         with tx(tenant["id"]) as db:
             for item in rows(db, """UPDATE reviews SET state='deleting' WHERE expires_at<=now()

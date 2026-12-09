@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import os
+from difflib import SequenceMatcher
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -13,6 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.exc import IntegrityError
+from argon2.exceptions import VerificationError
 
 from . import auth, files
 from .auth import current, lawyer, manager, platform
@@ -23,7 +25,7 @@ api = APIRouter(prefix="/api/v1")
 api.include_router(auth.router)
 mode = os.getenv("PARSER_MODE", os.getenv("AGENTLAW_MODE", "demo"))
 log = logging.getLogger(__name__)
-summary_fields = "id,title,category,state,version,error,owner,created_at,expires_at,completed_at"
+summary_fields = "id,title,category,state,version,error,owner,created_at,expires_at,completed_at,prior_id,batch_id"
 
 
 @app.middleware("http")
@@ -61,6 +63,24 @@ class TenantUpdate(BaseModel):
     payment: str = Field(max_length=60)
 
 
+class PlanInput(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    version: int = Field(ge=1, le=1000)
+    fee: int = Field(ge=0, le=100000)
+    review_limit: int = Field(ge=0, le=1000)
+    page_limit: int = Field(ge=0, le=2400)
+
+
+class PlanActive(BaseModel):
+    active: bool
+
+
+class SubscriptionAssignment(BaseModel):
+    plan_id: str = Field(min_length=1, max_length=80)
+    period_start: date
+    period_end: date | None = None
+
+
 class LawyerInput(BaseModel):
     email: EmailStr
 
@@ -87,7 +107,9 @@ def counts(db, tenant):
 @api.get("/admin/tenants")
 def tenants(user=Depends(platform)):
     with tx(platform=True) as db:
-        result = rows(db, "SELECT * FROM tenants WHERE deleted_at IS NULL ORDER BY name LIMIT 100")
+        result = rows(db, """SELECT t.*,s.plan_id FROM tenants t LEFT JOIN tenant_subscriptions s
+                            ON s.tenant_id=t.id AND s.status='active'
+                            WHERE t.deleted_at IS NULL ORDER BY t.name LIMIT 100""")
         for item in result:
             item["usage"] = counts(db, item["id"])
             item["member_count"] = one(db, "SELECT count(*) n FROM users WHERE tenant_id=:id AND active", id=item["id"])["n"]
@@ -147,6 +169,72 @@ def update_tenant(tenant: str, body: TenantUpdate, user=Depends(platform)):
             run(db, "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE tenant_id=:id)", id=tenant)
         audit(db, tenant, user["id"], "update_tenant", tenant)
     return {"ok": True}
+
+
+@api.get("/admin/plans")
+def list_plans(user=Depends(platform)):
+    with tx(platform=True) as db:
+        return rows(db, """SELECT id,name,version,fee,review_limit,page_limit,active,created_at
+                           FROM subscription_plans ORDER BY name,version DESC""")
+
+
+@api.post("/admin/plans", status_code=201)
+def create_plan(body: PlanInput, user=Depends(platform)):
+    with tx(platform=True) as db:
+        plan_id = uid()
+        run(db, """INSERT INTO subscription_plans(id,name,version,fee,review_limit,page_limit)
+                   VALUES (:id,:name,:version,:fee,:reviews,:pages)""",
+            id=plan_id, name=body.name.strip(), version=body.version, fee=body.fee,
+            reviews=body.review_limit, pages=body.page_limit)
+        audit(db, None, user["id"], "create_plan", plan_id)
+        return {"id": plan_id}
+
+
+@api.patch("/admin/plans/{plan_id}")
+def set_plan_active(plan_id: str, body: PlanActive, user=Depends(platform)):
+    with tx(platform=True) as db:
+        plan = one(db, "UPDATE subscription_plans SET active=:active WHERE id=:id RETURNING id",
+                   active=body.active, id=plan_id)
+        if not plan:
+            raise HTTPException(404, "套餐不存在")
+        audit(db, None, user["id"], "update_plan_status", plan_id)
+    return {"ok": True}
+
+
+@api.post("/admin/tenants/{tenant}/subscription")
+def assign_subscription(tenant: str, body: SubscriptionAssignment, user=Depends(platform)):
+    if body.period_end and body.period_end < body.period_start:
+        raise HTTPException(422, "套餐周期结束日不能早于开始日")
+    with tx(tenant, platform=True) as db:
+        tenant_row = one(db, "SELECT id FROM tenants WHERE id=:id AND deleted_at IS NULL FOR UPDATE", id=tenant)
+        plan = one(db, "SELECT * FROM subscription_plans WHERE id=:id AND active", id=body.plan_id)
+        if not tenant_row:
+            raise HTTPException(404, "律所不存在")
+        if not plan:
+            raise HTTPException(404, "套餐不存在或已停用")
+        run(db, "UPDATE tenant_subscriptions SET status='ended' WHERE tenant_id=:tenant AND status='active'",
+            tenant=tenant)
+        subscription_id = uid()
+        run(db, """INSERT INTO tenant_subscriptions(id,tenant_id,plan_id,plan_name,plan_version,fee,
+                   review_limit,page_limit,status,period_start,period_end,created_by)
+                   VALUES (:id,:tenant,:plan,:name,:version,:fee,:reviews,:pages,'active',:start,:end,:actor)""",
+            id=subscription_id, tenant=tenant, plan=plan["id"], name=plan["name"], version=plan["version"],
+            fee=plan["fee"], reviews=plan["review_limit"], pages=plan["page_limit"],
+            start=body.period_start, end=body.period_end, actor=user["id"])
+        run(db, """UPDATE tenants SET fee=:fee,review_limit=:reviews,page_limit=:pages,expires_at=:end
+                   WHERE id=:tenant""", fee=plan["fee"], reviews=plan["review_limit"],
+            pages=plan["page_limit"], end=body.period_end, tenant=tenant)
+        audit(db, tenant, user["id"], "assign_subscription", subscription_id)
+        return {"id": subscription_id, "plan_name": plan["name"], "plan_version": plan["version"],
+                "fee": plan["fee"], "review_limit": plan["review_limit"], "page_limit": plan["page_limit"]}
+
+
+@api.get("/admin/tenants/{tenant}/subscriptions")
+def tenant_subscriptions(tenant: str, user=Depends(platform)):
+    with tx(tenant, platform=True) as db:
+        return rows(db, """SELECT id,plan_id,plan_name,plan_version,fee,review_limit,page_limit,status,
+                           period_start,period_end,created_at FROM tenant_subscriptions
+                           WHERE tenant_id=:tenant ORDER BY created_at DESC LIMIT 50""", tenant=tenant)
 
 
 @api.get("/admin/tenants/{tenant}/members")
@@ -212,6 +300,129 @@ def quota(user=Depends(manager)):
                 "page_warning": usage["pages"] + usage["page_reserved"] >= 320}
 
 
+class TenantExportRequest(BaseModel):
+    confirm_tenant_name: str = Field(min_length=1, max_length=100)
+    password: str = Field(min_length=1, max_length=128)
+
+
+def verify_tenant_admin_confirmation(db, user, tenant_name, password):
+    tenant = one(db, "SELECT name FROM tenants WHERE id=:id AND active", id=user["tenant_id"])
+    if not tenant or tenant["name"].strip() != tenant_name.strip():
+        raise HTTPException(422, "律所名称确认不匹配")
+    credentials = one(db, "SELECT password FROM users WHERE id=:id AND active", id=user["id"])
+    try:
+        valid = credentials and auth.hasher.verify(credentials["password"], password)
+    except VerificationError:
+        valid = False
+    if not valid:
+        raise HTTPException(401, "密码验证失败")
+
+
+@api.post("/tenant/data-exports", status_code=202)
+def request_tenant_export(body: TenantExportRequest, user=Depends(manager)):
+    with tx(user["tenant_id"]) as db:
+        verify_tenant_admin_confirmation(db, user, body.confirm_tenant_name, body.password)
+        existing = one(db, """SELECT id,state FROM tenant_data_exports
+                               WHERE tenant_id=:tenant AND state IN ('queued','ready')
+                               AND expires_at>now() ORDER BY created_at DESC LIMIT 1""",
+                       tenant=user["tenant_id"])
+        if existing:
+            return existing
+        export_id = uid()
+        run(db, """INSERT INTO tenant_data_exports(id,tenant_id,requested_by,state)
+                   VALUES (:id,:tenant,:requester,'queued')""",
+            id=export_id, tenant=user["tenant_id"], requester=user["id"])
+        job(db, user["tenant_id"], export_id, "tenant_export")
+        audit(db, user["tenant_id"], user["id"], "request_tenant_data_export", export_id)
+        return {"id": export_id, "state": "queued"}
+
+
+@api.get("/tenant/data-exports")
+def tenant_exports(user=Depends(manager)):
+    with tx(user["tenant_id"]) as db:
+        return rows(db, """SELECT id,CASE WHEN expires_at<=now() THEN 'expired' ELSE state END AS state,
+                           error,created_at,expires_at FROM tenant_data_exports
+                           WHERE tenant_id=:tenant ORDER BY created_at DESC LIMIT 20""",
+                    tenant=user["tenant_id"])
+
+
+@api.get("/tenant/data-exports/{export_id}/download")
+def download_tenant_export(export_id: str, user=Depends(manager)):
+    with tx(user["tenant_id"]) as db:
+        item = one(db, """SELECT * FROM tenant_data_exports WHERE id=:id
+                          AND tenant_id=:tenant AND state='ready' AND expires_at>now() FOR UPDATE""",
+                   id=export_id, tenant=user["tenant_id"])
+        if not item or not item["object_key"]:
+            raise HTTPException(404, "导出文件不存在或已过期")
+        data = files.get(item["object_key"])
+        audit(db, user["tenant_id"], user["id"], "download_tenant_data_export", export_id)
+    return Response(data, media_type="application/zip",
+                    headers={"Content-Disposition": 'attachment; filename="agentlaw-tenant-export.zip"'})
+
+
+class TenantClosureRequestInput(TenantExportRequest):
+    pass
+
+
+@api.post("/tenant/closure-requests", status_code=202)
+def request_tenant_closure(body: TenantClosureRequestInput, user=Depends(manager)):
+    with tx(user["tenant_id"]) as db:
+        verify_tenant_admin_confirmation(db, user, body.confirm_tenant_name, body.password)
+        existing = one(db, """SELECT id,state FROM tenant_closure_requests
+                               WHERE tenant_id=:tenant AND state='requested'
+                               ORDER BY created_at DESC LIMIT 1""", tenant=user["tenant_id"])
+        if existing:
+            return existing
+        request_id = uid()
+        run(db, """INSERT INTO tenant_closure_requests(id,tenant_id,requested_by)
+                   VALUES (:id,:tenant,:requester)""",
+            id=request_id, tenant=user["tenant_id"], requester=user["id"])
+        audit(db, user["tenant_id"], user["id"], "request_tenant_closure", request_id)
+        return {"id": request_id, "state": "requested"}
+
+
+@api.get("/tenant/closure-requests")
+def tenant_closure_requests(user=Depends(manager)):
+    with tx(user["tenant_id"]) as db:
+        return rows(db, """SELECT id,state,admin_note,created_at,resolved_at FROM tenant_closure_requests
+                           WHERE tenant_id=:tenant ORDER BY created_at DESC LIMIT 20""",
+                    tenant=user["tenant_id"])
+
+
+class TenantClosureDecision(BaseModel):
+    approve: bool
+    admin_note: str = Field(default="", max_length=1000)
+
+
+@api.get("/admin/tenant-closure-requests")
+def admin_tenant_closure_requests(user=Depends(platform)):
+    with tx(platform=True) as db:
+        return rows(db, """SELECT c.id,c.tenant_id,t.name AS tenant_name,c.requested_by,u.email AS requester_email,
+                           c.state,c.admin_note,c.created_at
+                           FROM tenant_closure_requests c JOIN tenants t ON t.id=c.tenant_id
+                           JOIN users u ON u.id=c.requested_by
+                           WHERE c.state='requested' ORDER BY c.created_at LIMIT 100""")
+
+
+@api.post("/admin/tenant-closure-requests/{request_id}/resolve")
+def resolve_tenant_closure(request_id: str, body: TenantClosureDecision, user=Depends(platform)):
+    with tx(platform=True) as db:
+        request = one(db, """SELECT id,tenant_id FROM tenant_closure_requests
+                             WHERE id=:id AND state='requested' FOR UPDATE""", id=request_id)
+        if not request:
+            raise HTTPException(404, "注销申请不存在或已处理")
+    if body.approve:
+        delete_tenant(request["tenant_id"], user)
+    with tx(platform=True) as db:
+        run(db, """UPDATE tenant_closure_requests SET state=:state,admin_note=:note,
+                   resolved_at=now(),resolved_by=:actor WHERE id=:id AND state='requested'""",
+            state="approved" if body.approve else "rejected", note=body.admin_note,
+            actor=user["id"], id=request_id)
+        audit(db, request["tenant_id"], user["id"],
+              "approve_tenant_closure" if body.approve else "reject_tenant_closure", request_id)
+    return {"ok": True, "state": "approved" if body.approve else "rejected"}
+
+
 @api.get("/audit-events")
 def audits(user=Depends(current)):
     platform_user = user["role"] == "PLATFORM_ADMIN"
@@ -236,7 +447,11 @@ ACTION_LABELS = {
     "revoke_member": "取消律师共享", "complete_review": "完成律师复核", "delete_requested": "发起合同删除",
     "delete_completed": "完成合同删除", "create_export": "生成审查报告", "download_report": "下载审查报告",
     "ai_result_saved": "保存 AI 审查结果", "create_rule": "添加律所规则", "update_rule": "修改律所规则状态",
-    "settle_parser": "调整文档解析页数",
+    "settle_parser": "调整文档解析页数", "create_review_batch": "创建批量审查任务",
+    "compare_review_versions": "对比合同版本", "request_tenant_data_export": "申请律所数据导出",
+    "download_tenant_data_export": "下载律所数据包", "request_tenant_closure": "提交律所注销申请",
+    "approve_tenant_closure": "批准律所注销", "reject_tenant_closure": "驳回律所注销申请",
+    "create_plan": "创建套餐版本", "update_plan_status": "修改套餐状态", "assign_subscription": "分配律所套餐",
 }
 
 
@@ -262,7 +477,7 @@ def describe_audits(db, events, platform_user):
                     "accept_reset", "change_initial_password", "login"}
     review_actions = {"create_review", "view_review", "download_original", "submit_review", "cancel_review",
                       "grant_member", "revoke_member", "complete_review", "delete_requested", "delete_completed",
-                      "create_export", "ai_result_saved"}
+                      "create_export", "ai_result_saved", "compare_review_versions"}
     actor_map = lookup_rows(db, "users", "email,role,active", [event["actor"] for event in events])
     tenants = lookup_rows(db, "tenants", "name", [event["target"] for event in events
                                                       if event["action"] in tenant_actions])
@@ -270,19 +485,26 @@ def describe_audits(db, events, platform_user):
                                                                if event["action"] in user_actions])
     usages = lookup_rows(db, "usage", "target", [event["target"] for event in events
                                                     if event["action"] == "settle_parser"])
-    exports, reviews, rules = {}, {}, {}
+    exports, reviews, rules, batches, data_exports, closure_requests = {}, {}, {}, {}, {}, {}
     by_tenant = {}
     for event in events:
         tenant = event["tenant_id"]
         if not tenant:
             continue
-        group = by_tenant.setdefault(tenant, {"exports": [], "reviews": [], "rules": [], "usage": []})
+        group = by_tenant.setdefault(tenant, {"exports": [], "reviews": [], "rules": [], "usage": [],
+                                               "batches": [], "data_exports": [], "closures": []})
         if event["action"] == "download_report":
             group["exports"].append(event["target"])
         elif event["action"] == "settle_parser":
             group["usage"].append(event["target"])
         elif event["action"] in review_actions:
             group["reviews"].append(event["target"])
+        elif event["action"] == "create_review_batch":
+            group["batches"].append(event["target"])
+        elif event["action"] in {"request_tenant_data_export", "download_tenant_data_export"}:
+            group["data_exports"].append(event["target"])
+        elif event["action"] in {"request_tenant_closure", "approve_tenant_closure", "reject_tenant_closure"}:
+            group["closures"].append(event["target"])
         elif event["action"] in {"create_rule", "update_rule"}:
             group["rules"].append(event["target"])
 
@@ -294,6 +516,9 @@ def describe_audits(db, events, platform_user):
             review_ids += [usages[item]["target"] for item in group["usage"] if item in usages]
             reviews.update(lookup_rows(scoped, "reviews", "title,state", review_ids))
             rules.update(lookup_rows(scoped, "knowledge", "name", group["rules"]))
+            batches.update(lookup_rows(scoped, "review_batches", "owner", group["batches"]))
+            data_exports.update(lookup_rows(scoped, "tenant_data_exports", "state", group["data_exports"]))
+            closure_requests.update(lookup_rows(scoped, "tenant_closure_requests", "state", group["closures"]))
         if platform_user:
             with tx(tenant) as scoped:
                 collect(scoped)
@@ -337,6 +562,16 @@ def describe_audits(db, events, platform_user):
             usage = usages.get(identifier)
             review_item = reviews.get(usage["target"]) if usage else None
             event["target_label"] = audit_object(review_item["title"] if review_item else None, identifier, "解析账单")
+        elif action == "create_review_batch":
+            event["target_label"] = audit_object("合同批次" if identifier in batches else None, identifier)
+        elif action in {"request_tenant_data_export", "download_tenant_data_export"}:
+            event["target_label"] = audit_object("律所数据包" if identifier in data_exports else None, identifier)
+        elif action in {"request_tenant_closure", "approve_tenant_closure", "reject_tenant_closure"}:
+            event["target_label"] = audit_object("律所注销申请" if identifier in closure_requests else None, identifier)
+        elif action in {"create_plan", "update_plan_status"}:
+            event["target_label"] = audit_object(None, identifier, "套餐版本")
+        elif action == "assign_subscription":
+            event["target_label"] = audit_object(None, identifier, "律所订阅")
         elif action.startswith("decision_"):
             event["target_label"] = audit_object(None, identifier, "审查建议")
         elif action in review_actions:
@@ -459,6 +694,142 @@ def create_review(title: str = Form(min_length=1, max_length=150),
     return {"id": id_}
 
 
+def batch_summary(batch, children):
+    states = [item["state"] for item in children]
+    failed = bool(batch["errors"]) or any(state in {"parse_failed", "generation_failed"} for state in states)
+    active_states = {"queued", "parsing", "generating", "deleting"}
+    if not children and batch["errors"]:
+        state = "failed"
+    elif any(value in active_states for value in states):
+        state = "processing"
+    elif failed and any(value in {"ready", "reviewing", "completed"} for value in states):
+        state = "partial_failed"
+    elif failed:
+        state = "failed"
+    elif states and all(value == "completed" for value in states):
+        state = "completed"
+    elif states:
+        state = "ready_for_review"
+    else:
+        state = "empty"
+    return {"id": batch["id"], "state": state, "created_at": batch["created_at"],
+            "errors": batch["errors"], "items": children}
+
+
+@api.post("/review-batches", status_code=201)
+def create_review_batch(uploads: list[UploadFile] = File(),
+                        category: Literal["nda", "purchase"] = Form(),
+                        goal: str = Form(default="", max_length=2000),
+                        counterparty: str = Form(default="", max_length=200),
+                        background: str = Form(default="", max_length=4000),
+                        request_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
+                        user=Depends(lawyer)):
+    if not uploads:
+        raise HTTPException(422, "请至少选择一份合同")
+    if len(uploads) > 10:
+        raise HTTPException(422, "每批最多上传 10 份合同")
+    tenant, batch_id = user["tenant_id"], uid()
+    existing_batch = None
+    with tx(tenant) as db:
+        if request_key:
+            run(db, "SELECT pg_advisory_xact_lock(hashtextextended(:key,4))",
+                key=f"batch:{tenant}:{user['id']}:{request_key}")
+            existing = one(db, """SELECT id FROM review_batches WHERE tenant_id=:tenant
+                                  AND owner=:owner AND request_key=:key""",
+                           tenant=tenant, owner=user["id"], key=request_key)
+            if existing:
+                existing_batch = existing["id"]
+        if not existing_batch:
+            run(db, "INSERT INTO review_batches(id,tenant_id,owner,request_key) VALUES (:id,:tenant,:owner,:key)",
+                id=batch_id, tenant=tenant, owner=user["id"], key=request_key)
+            audit(db, tenant, user["id"], "create_review_batch", batch_id)
+    if existing_batch:
+        return batch_detail(existing_batch, user)
+
+    errors, created = [], []
+    for upload in uploads:
+        filename = Path((upload.filename or "").replace("\\", "/")).name
+        try:
+            data = upload.file.read(files.LIMIT + 1)
+            pages, _ = files.inspect(filename, data)
+        except ValueError as error:
+            errors.append({"filename": filename or "未命名文件", "error": str(error)})
+            continue
+        except Exception:
+            errors.append({"filename": filename or "未命名文件", "error": "无法读取文档，请检查文件格式"})
+            continue
+
+        review_id = uid()
+        object_key = f"{tenant}/{review_id}/original"
+        try:
+            files.put(object_key, data)
+            with tx(tenant) as db:
+                run(db, """INSERT INTO reviews(id,tenant_id,owner,title,category,goal,counterparty,background,scope,
+                           filename,object_key,page_count,fingerprint,batch_id)
+                           VALUES (:id,:tenant,:owner,:title,:category,:goal,:counterparty,:background,
+                           '文档全文',:filename,:key,:pages,:fingerprint,:batch)""",
+                    id=review_id, tenant=tenant, owner=user["id"],
+                    title=Path(filename).stem[:150] or "合同审查", category=category,
+                    goal=goal, counterparty=counterparty, background=background,
+                    filename=filename, key=object_key, pages=pages,
+                    fingerprint=hashlib.sha256(data).hexdigest(), batch=batch_id)
+                item = one(db, "SELECT * FROM reviews WHERE id=:id", id=review_id)
+                try:
+                    enqueue(db, item, user)
+                    state, error = "queued", None
+                except HTTPException as quota_error:
+                    state, error = "draft", quota_error.detail
+                    run(db, "UPDATE reviews SET error=:error WHERE id=:id", error=error, id=review_id)
+                    errors.append({"filename": filename, "error": error, "review_id": review_id})
+                audit(db, tenant, user["id"], "create_review", review_id)
+            created.append({"id": review_id, "title": Path(filename).stem[:150], "filename": filename,
+                            "state": state, "error": error})
+        except Exception:
+            try:
+                files.delete(object_key)
+            except Exception:
+                log.warning("batch object cleanup failed review=%s", review_id)
+            raise
+
+    with tx(tenant) as db:
+        run(db, "UPDATE review_batches SET errors=CAST(:errors AS jsonb) WHERE id=:id",
+            errors=json.dumps(errors, ensure_ascii=False), id=batch_id)
+    result = batch_detail(batch_id, user)
+    result["created"] = created
+    return result
+
+
+def batch_detail(batch_id, user):
+    with tx(user["tenant_id"]) as db:
+        batch = one(db, "SELECT * FROM review_batches WHERE id=:id AND owner=:owner",
+                    id=batch_id, owner=user["id"])
+        if not batch:
+            raise HTTPException(404, "批次不存在或无权限")
+        children = rows(db, f"""SELECT {summary_fields},filename FROM reviews
+                                WHERE batch_id=:batch AND owner=:owner ORDER BY created_at,id""",
+                        batch=batch_id, owner=user["id"])
+        return batch_summary(batch, children)
+
+
+@api.get("/review-batches")
+def list_review_batches(user=Depends(lawyer)):
+    with tx(user["tenant_id"]) as db:
+        batches = rows(db, """SELECT * FROM review_batches WHERE owner=:owner
+                             ORDER BY created_at DESC LIMIT 20""", owner=user["id"])
+        results = []
+        for batch in batches:
+            children = rows(db, f"""SELECT {summary_fields},filename FROM reviews
+                                    WHERE batch_id=:batch AND owner=:owner ORDER BY created_at,id""",
+                            batch=batch["id"], owner=user["id"])
+            results.append(batch_summary(batch, children))
+        return results
+
+
+@api.get("/review-batches/{batch_id}")
+def get_review_batch(batch_id: str, user=Depends(lawyer)):
+    return batch_detail(batch_id, user)
+
+
 @api.get("/reviews/{review_id}")
 def detail(review_id: str, user=Depends(lawyer)):
     with tx(user["tenant_id"]) as db:
@@ -467,6 +838,54 @@ def detail(review_id: str, user=Depends(lawyer)):
             return {"id": review_id, "state": item["state"] if item["state"] in {"deleting","deleted"} else "deleting"}
         audit(db, user["tenant_id"], user["id"], "view_review", review_id)
         return view(item)
+
+
+def comparison_lines(item):
+    result = []
+    for index, section in enumerate(item.get("sections") or [], 1):
+        section_id = section.get("id", index)
+        page = section.get("page")
+        for line in (section.get("text") or "").splitlines():
+            if line.strip():
+                result.append({"text": line.strip(), "section": section_id, "page": page})
+    if not result and item.get("source"):
+        result.extend({"text": line.strip(), "section": 1, "page": None}
+                      for line in item["source"].splitlines() if line.strip())
+    return result
+
+
+@api.get("/reviews/{review_id}/compare")
+def compare_review_versions(review_id: str, user=Depends(lawyer)):
+    with tx(user["tenant_id"]) as db:
+        current = review(db, review_id, user)
+        if not current.get("prior_id"):
+            raise HTTPException(404, "该合同没有上一版本")
+        prior = review(db, current["prior_id"], user)
+        if prior["owner"] != current["owner"] or prior["category"] != current["category"]:
+            raise HTTPException(404, "版本不存在或无权限")
+        if not current.get("sections") or not prior.get("sections"):
+            raise HTTPException(409, "当前版本和上一版本都需要先完成文档解析")
+        old_lines, new_lines = comparison_lines(prior), comparison_lines(current)
+        matcher = SequenceMatcher(a=[line["text"] for line in old_lines],
+                                  b=[line["text"] for line in new_lines], autojunk=False)
+        changes = []
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                continue
+            old_part, new_part = old_lines[i1:i2], new_lines[j1:j2]
+            old_sections = {line["section"] for line in old_part}
+            new_sections = {line["section"] for line in new_part}
+            old_findings = [finding for finding in (prior.get("findings") or [])
+                            if finding.get("section") in old_sections]
+            new_findings = [finding for finding in (current.get("findings") or [])
+                            if finding.get("section") in new_sections]
+            changes.append({"kind": {"replace":"modified", "delete":"deleted", "insert":"added"}[tag],
+                            "before": old_part, "after": new_part,
+                            "previous_findings": old_findings, "current_findings": new_findings})
+        audit(db, user["tenant_id"], user["id"], "compare_review_versions", review_id)
+        return {"current_id": current["id"], "current_title": current["title"],
+                "previous_id": prior["id"], "previous_title": prior["title"],
+                "changes": changes, "change_count": len(changes)}
 
 
 @api.get("/reviews/{review_id}/original")

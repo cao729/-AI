@@ -1,16 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Alert, App as AntApp, Button, Card, ConfigProvider, Empty, Form, Input, InputNumber, Modal, Select, Space, Table, Tag, Upload } from 'antd';
-import { AuditOutlined, BookOutlined, FileSearchOutlined, LogoutOutlined, PlusOutlined, TeamOutlined } from '@ant-design/icons';
+import { AuditOutlined, BookOutlined, DatabaseOutlined, FileSearchOutlined, LogoutOutlined, PlusOutlined, TeamOutlined } from '@ant-design/icons';
 import zhCN from 'antd/locale/zh_CN';
 import './style.css';
 
 type User = {id:string;email:string;role:string;tenant_admin:boolean;tenant_id:string;must_change_password:boolean};
-type Review = {id:string;title:string;category:string;state:string;version:number;owner:string;scope:string;goal:string;error?:string;created_at:string;filename?:string;source?:string;sections?:Section[];findings?:Finding[];members:string[];analysis?:{demo?:boolean}};
+type Review = {id:string;title:string;category:string;state:string;version:number;owner:string;scope:string;goal:string;error?:string;created_at:string;filename?:string;source?:string;sections?:Section[];findings?:Finding[];members:string[];prior_id?:string|null;batch_id?:string|null;analysis?:{demo?:boolean}};
 type Section = {id:number;page?:number;text:string};
 type Finding = {id:string;section:number;severity:string;category:string;quote:string;finding:string;recommendation:string;rationale:string;uncertainty:string;citations:{id:string;name:string;version:string;url?:string}[];decisions?:{status:string;note:string;by:string}[]};
 type Usage = {month:string;reviews:number;review_reserved:number;pages:number;page_reserved:number;review_remaining?:number;page_remaining?:number;review_warning?:boolean;page_warning?:boolean;details:{kind:string;reserved:number;estimated:number;actual:number|null;tokens_in:number;tokens_out:number}[]};
-type Tenant = {id:string;name:string;active:boolean;review_limit:number;page_limit:number;fee:number;payment:string;expires_at?:string;member_count:number;usage:Usage};
+type Tenant = {id:string;name:string;active:boolean;review_limit:number;page_limit:number;fee:number;payment:string;expires_at?:string;member_count:number;usage:Usage;plan_id?:string};
+type Plan = {id:string;name:string;version:number;fee:number;review_limit:number;page_limit:number;active:boolean;created_at:string};
 type Member = {id:string;email:string;active:boolean;tenant_admin:boolean;must_change_password:boolean};
 type Rule = {id:string;name:string;version:string;content:string;active:boolean;tenant_id?:string;url?:string;source_filename?:string};
 type Event = {id:number;action:string;target:string;actor:string;created_at:string;action_label:string;actor_label:string;target_label:string};
@@ -21,6 +22,12 @@ const decisions:Record<string,string>={accepted:'采纳',modified:'修改后采�
 const categories:Record<string,string>={nda:'保密协议（NDA）',purchase:'采购 / 服务合同'};
 const busy = ['queued','parsing','generating','deleting'];
 const apiRoot = '/api/v1';
+type BatchItem = Pick<Review,'id'|'title'|'category'|'state'|'error'|'created_at'|'prior_id'> & {filename?:string};
+type ReviewBatch = {id:string;state:string;created_at:string;errors:{filename:string;error:string;review_id?:string}[];items:BatchItem[]};
+type CompareLine = {text:string;section:number;page?:number|null};
+type CompareResult = {current_title:string;previous_title:string;change_count:number;changes:{kind:string;before:CompareLine[];after:CompareLine[];previous_findings:Finding[];current_findings:Finding[]}[]};
+type TenantExport = {id:string;state:string;error?:string;created_at:string;expires_at:string};
+type ClosureRequest = {id:string;tenant_id:string;tenant_name?:string;requester_email?:string;state:string;admin_note:string;created_at:string};
 async function api<T>(path:string, method='GET', body?:unknown, extra?:HeadersInit):Promise<T> {
   const headers = new Headers(extra);
   if (body && !(body instanceof FormData)) headers.set('Content-Type','application/json');
@@ -136,12 +143,30 @@ function FindingCard({finding,editable,onChoose,onLocate}:{finding:Finding;edita
   </Card>;
 }
 
+function VersionCompare({reviewId,onClose}:{reviewId:string;onClose:()=>void}) {
+  const [result,setResult]=useState<CompareResult>();
+  const [error,setError]=useState('');
+  useEffect(()=>{api<CompareResult>('/reviews/'+reviewId+'/compare').then(setResult).catch(e=>setError((e as Error).message));},[reviewId]);
+  const kindLabel:Record<string,string>={added:'新增',deleted:'删除',modified:'修改'};
+  return <Modal open title="合同版本对比" onCancel={onClose} footer={<Button onClick={onClose}>关闭</Button>} width={900}>
+    {error?<Alert type="warning" showIcon message={error}/>:!result?<p>正在对比版本…</p>:<>
+      <p className="muted">上一版本：{result.previous_title}　→　当前版本：{result.current_title}　·　{result.change_count} 处变更</p>
+      {result.changes.length?result.changes.map((change,index)=><Card key={index} size="small" title={<Tag color={change.kind==='added'?'green':change.kind==='deleted'?'red':'orange'}>{kindLabel[change.kind]||change.kind}</Tag>} className="toolbar">
+        {change.before.length>0&&<div className="segment"><small>上一版本</small><p>{change.before.map(x=>x.text).join('\n')}</p></div>}
+        {change.after.length>0&&<div className="segment"><small>当前版本</small><p>{change.after.map(x=>x.text).join('\n')}</p></div>}
+        {(change.previous_findings.length>0||change.current_findings.length>0)&&<p className="muted">关联审查项：上一版本 {change.previous_findings.length} 条，当前版本 {change.current_findings.length} 条</p>}
+      </Card>):<Empty description="未发现文本差异"/>}
+    </>}
+  </Modal>;
+}
+
 function Workspace({id,user,onBack,onNew}:{id:string;user:User;onBack:()=>void;onNew:(prior:Review)=>void}) {
   const [item,setItem]=useState<Review>();
   const [members,setMembers]=useState<Member[]>([]);
   const [selected,setSelected]=useState<string>();
   const [located,setLocated]=useState<number>();
   const [deleteOpen,setDeleteOpen]=useState(false);
+  const [compareOpen,setCompareOpen]=useState(false);
   const action=useAction();
   const path='/reviews/'+id;
   const refresh=async()=>setItem(await api<Review>(path));
@@ -176,6 +201,7 @@ function Workspace({id,user,onBack,onNew}:{id:string;user:User;onBack:()=>void;o
       {editable&&<Button type="primary" onClick={()=>void run('POST',path+'/complete',{version:item.version})}>完成复核</Button>}
       {item.state==='completed'&&['docx','pdf'].map(format=><Button key={format} loading={action.loading} onClick={()=>void action.execute(()=>getReport(format))}>导出 {format.toUpperCase()}</Button>)}
       {own&&item.state==='completed'&&<Button onClick={()=>onNew(item)}>审查新版本</Button>}
+      {item.prior_id&&<Button onClick={()=>setCompareOpen(true)}>对比上一版本</Button>}
       {item.filename&&<Button href={apiRoot+path+'/original'}>下载原合同</Button>}
       {own&&<Button danger onClick={()=>setDeleteOpen(true)}>删除工作区</Button>}
       </Space>
@@ -199,6 +225,158 @@ function Workspace({id,user,onBack,onNew}:{id:string;user:User;onBack:()=>void;o
       onOk={()=>void action.execute(async()=>{await api('/workspaces/'+id,'DELETE');setDeleteOpen(false);await refresh();})}>
       原文件、审查结果和报告将在删除后无法访问。
     </Modal>}
+    {compareOpen&&<VersionCompare reviewId={id} onClose={()=>setCompareOpen(false)}/>}
+  </>;
+}
+
+function BatchUpload({close,created}:{close:()=>void;created:()=>void}) {
+  const [files,setFiles]=useState<File[]>([]);
+  const action=useAction();
+  const [form]=Form.useForm();
+  const {message}=AntApp.useApp();
+  return <Modal open title="批量上传合同" onCancel={close} footer={null} destroyOnHidden>
+    <Alert type="info" showIcon message="每批最多 10 份文字版 PDF 或 DOCX。系统为每份合同分别创建任务并计量；个别文件失败不影响其他文件。" className="toolbar"/>
+    <Form form={form} layout="vertical" initialValues={{category:'nda'}} onFinish={values=>action.execute(async()=>{
+      if(!files.length)throw new Error('请至少选择一份合同');
+      const body=new FormData();files.forEach(file=>body.append('uploads',file));
+      body.set('category',values.category);body.set('goal',values.goal||'');body.set('counterparty',values.counterparty||'');body.set('background',values.background||'');
+      const result=await api<ReviewBatch>('/review-batches','POST',body,{'Idempotency-Key':crypto.randomUUID()});
+      created();close();
+      if(result.errors.length)message.warning(`批次已创建，${result.errors.length} 个文件未能提交，请查看批次详情`);
+      else message.success(`已创建 ${result.items.length} 个合同任务`);
+    })}>
+      <Form.Item label="合同类型" name="category"><Select options={Object.entries(categories).map(([value,label])=>({value,label}))}/></Form.Item>
+      <Form.Item label="审查目标" name="goal"><Input placeholder="例如：以采购方身份审查"/></Form.Item>
+      <Form.Item label="对方主体" name="counterparty"><Input/></Form.Item>
+      <Form.Item label="业务背景" name="background"><Input.TextArea rows={2}/></Form.Item>
+      <Form.Item label="合同文件"><input type="file" multiple accept=".pdf,.docx" onChange={e=>setFiles(Array.from(e.target.files||[]))}/>{files.length>0&&<p className="muted">已选择 {files.length} 份：{files.map(file=>file.name).join('、')}</p>}</Form.Item>
+      <Button type="primary" htmlType="submit" loading={action.loading}>创建批量任务</Button>
+    </Form>
+  </Modal>;
+}
+
+function BatchList({refreshKey,onOpen}:{refreshKey:number;onOpen:(id:string)=>void}) {
+  const [items,setItems]=useState<ReviewBatch[]>([]);
+  const action=useAction();
+  const refresh=async()=>setItems(await api<ReviewBatch[]>('/review-batches'));
+  useEffect(()=>{void action.execute(refresh);},[refreshKey]);
+  const stateLabels:Record<string,string>={processing:'处理中',partial_failed:'部分失败',failed:'失败',completed:'全部完成',ready_for_review:'待复核',empty:'无有效文件'};
+  return <Card className="table-wrap toolbar" title="最近批量任务" extra={<Button type="link" onClick={()=>void action.execute(refresh)}>刷新</Button>}>
+    <Table rowKey="id" size="small" pagination={false} dataSource={items} expandable={{expandedRowRender:batch=><Table rowKey="id" size="small" pagination={false} dataSource={batch.items} columns={[
+      {title:'文件',render:(_,item)=><Space>{item.filename||item.title}{item.error&&<Tag color="red">{item.error}</Tag>}</Space>},
+      {title:'任务状态',render:(_,item)=><Status state={item.state}/>},
+      {title:'操作',render:(_,item)=><Button type="link" onClick={()=>onOpen(item.id)}>打开任务</Button>}
+    ]}/>}}
+      columns={[{title:'批次',dataIndex:'id',render:(value:string)=><span>{value.slice(0,8)}</span>},
+        {title:'状态',render:(_,item)=><Tag color={item.state==='partial_failed'||item.state==='failed'?'orange':'blue'}>{stateLabels[item.state]||item.state}</Tag>},
+        {title:'合同数',render:(_,item)=>item.items.length+item.errors.filter(error=>!error.review_id).length},
+        {title:'创建时间',render:(_,item)=>fmt(item.created_at)}]}/>
+    {items.some(item=>item.errors.length>0)&&<p className="muted small-text">失败文件会显示在展开详情中；可进入已创建的任务单独重试。</p>}
+  </Card>;
+}
+
+function TenantData(){
+  const [tenantName,setTenantName]=useState('');
+  const [items,setItems]=useState<TenantExport[]>([]);
+  const [closures,setClosures]=useState<ClosureRequest[]>([]);
+  const [closureOpen,setClosureOpen]=useState(false);
+  const [form]=Form.useForm();
+  const [closureForm]=Form.useForm();
+  const action=useAction();
+  const {message}=AntApp.useApp();
+  const refresh=async()=>{
+    const [quota,exports,requests]=await Promise.all([api<{name:string}>('/quota'),api<TenantExport[]>('/tenant/data-exports'),api<ClosureRequest[]>('/tenant/closure-requests')]);
+    setTenantName(quota.name);setItems(exports);setClosures(requests);
+  };
+  useEffect(()=>{void action.execute(refresh);},[]);
+  const stateLabels:Record<string,string>={queued:'生成中',ready:'可下载',failed:'生成失败',expired:'已过期'};
+  return <><div className="page-head"><div><p className="eyebrow">组织管理</p><h1>数据导出</h1></div></div>
+    <Card title="申请律所数据导出" className="toolbar">
+      <Alert type="info" showIcon message="导出包括成员、工作区元数据、合同原件与解析/审查结果、报告、律所规则、用量和操作审计。下载链接仅通过登录后的管理页面提供，有效期 24 小时。" className="toolbar"/>
+      <Form form={form} layout="vertical" onFinish={values=>action.execute(async()=>{
+        const item=await api<{id:string;state:string}>('/tenant/data-exports','POST',values);
+        message.success(item.state==='ready'?'已有可下载的数据包':'已提交导出任务');
+        await refresh();
+      })}>
+        <Form.Item label="确认律所名称" name="confirm_tenant_name" rules={[{required:true,message:'请输入律所名称'}]}><Input placeholder={tenantName||'律所名称'}/></Form.Item>
+        <Form.Item label="再次输入当前账号密码" name="password" rules={[{required:true,message:'请输入密码'}]}><Input.Password autoComplete="current-password"/></Form.Item>
+        <Space><Button type="primary" htmlType="submit" loading={action.loading}>申请导出</Button><Button onClick={()=>void action.execute(refresh)}>刷新状态</Button></Space>
+      </Form>
+    </Card>
+    <Card title="导出记录" className="table-wrap"><Table rowKey="id" dataSource={items} pagination={false} columns={[
+      {title:'编号',dataIndex:'id',render:(id:string)=><code>{id.slice(0,8)}</code>},
+      {title:'状态',render:(_,item)=><Tag color={item.state==='ready'?'green':item.state==='failed'?'red':'blue'}>{stateLabels[item.state]||item.state}</Tag>},
+      {title:'申请时间',render:(_,item)=>fmt(item.created_at)},
+      {title:'有效期至',render:(_,item)=>fmt(item.expires_at)},
+      {title:'操作',render:(_,item)=>item.state==='ready'?<Button type="link" href={apiRoot+'/tenant/data-exports/'+item.id+'/download'}>下载数据包</Button>:item.error||'—'}
+    ]}/></Card>
+    <Card title="律所注销申请" className="toolbar" extra={<Button danger onClick={()=>setClosureOpen(true)}>申请注销</Button>}>
+      <Alert type="warning" showIcon message="提交后由平台管理员审核；批准后将停用律所账号并启动合同数据删除流程。请先下载需要留存的数据。"/>
+      <Table rowKey="id" dataSource={closures} pagination={false} columns={[
+        {title:'申请时间',render:(_,item)=>fmt(item.created_at)},
+        {title:'状态',render:(_,item)=><Tag color={item.state==='requested'?'orange':item.state==='approved'?'red':'default'}>{item.state==='requested'?'待平台审核':item.state==='approved'?'已批准并开始删除':'已驳回'}</Tag>},
+        {title:'平台说明',dataIndex:'admin_note'}
+      ]}/>
+    </Card>
+    <Modal open={closureOpen} title="申请注销律所" okText="提交申请" cancelText="取消" confirmLoading={action.loading}
+      onCancel={()=>setClosureOpen(false)} onOk={()=>closureForm.submit()}>
+      <p>请确认律所名称并再次输入当前密码。提交后等待平台管理员审核，批准后会立即停用账号。</p>
+      <Form form={closureForm} layout="vertical" onFinish={values=>action.execute(async()=>{
+        await api('/tenant/closure-requests','POST',values);setClosureOpen(false);closureForm.resetFields();message.success('注销申请已提交');await refresh();
+      })}>
+        <Form.Item label="律所名称" name="confirm_tenant_name" rules={[{required:true,message:'请输入律所名称'}]}><Input placeholder={tenantName}/></Form.Item>
+        <Form.Item label="当前账号密码" name="password" rules={[{required:true,message:'请输入密码'}]}><Input.Password autoComplete="current-password"/></Form.Item>
+      </Form>
+    </Modal>
+  </>;
+}
+
+function ClosureRequests(){
+  const [items,setItems]=useState<ClosureRequest[]>([]);
+  const action=useAction();
+  const {message}=AntApp.useApp();
+  const refresh=async()=>setItems(await api<ClosureRequest[]>('/admin/tenant-closure-requests'));
+  useEffect(()=>{void action.execute(refresh);},[]);
+  async function resolve(item:ClosureRequest,approve:boolean){
+    Modal.confirm({title:approve?`批准“${item.tenant_name}”注销？`:`驳回“${item.tenant_name}”注销申请？`,
+      content:approve?'批准后会停用该律所，并为其合同工作区启动删除任务。':'申请将标记为驳回，律所保持可用。',
+      okText:approve?'批准并停用':'确认驳回',cancelText:'取消',okButtonProps:approve?{danger:true}:undefined,
+      onOk:async()=>{await api('/admin/tenant-closure-requests/'+item.id+'/resolve','POST',{approve,admin_note:''});message.success(approve?'已批准注销并启动清理':'已驳回申请');await refresh();}
+    });
+  }
+  return <><div className="page-head"><div><p className="eyebrow">平台管理</p><h1>注销申请</h1></div><Button onClick={()=>void action.execute(refresh)}>刷新</Button></div>
+    <Card className="table-wrap"><Table rowKey="id" dataSource={items} pagination={false} columns={[
+      {title:'律所',dataIndex:'tenant_name'},{title:'申请人',dataIndex:'requester_email'},
+      {title:'申请时间',render:(_,item)=>fmt(item.created_at)},
+      {title:'操作',render:(_,item)=><Space><Button danger onClick={()=>resolve(item,true)}>批准并停用</Button><Button onClick={()=>resolve(item,false)}>驳回</Button></Space>}
+    ]}/></Card>
+  </>;
+}
+
+function Plans(){
+  const [items,setItems]=useState<Plan[]>([]);
+  const [form]=Form.useForm();
+  const action=useAction();
+  const refresh=async()=>setItems(await api<Plan[]>('/admin/plans'));
+  useEffect(()=>{void action.execute(refresh);},[]);
+  return <><div className="page-head"><div><p className="eyebrow">平台管理</p><h1>套餐管理</h1></div></div>
+    <Card title="创建套餐版本" className="toolbar"><Form form={form} layout="inline" initialValues={{version:1,fee:500,review_limit:50,page_limit:400}} onFinish={values=>action.execute(async()=>{
+      await api('/admin/plans','POST',values);form.resetFields();await refresh();
+    })}>
+      <Form.Item name="name" rules={[{required:true,message:'请输入套餐名称'}]}><Input placeholder="套餐名称"/></Form.Item>
+      <Form.Item name="version" rules={[{required:true}]}><InputNumber min={1} precision={0} placeholder="版本"/></Form.Item>
+      <Form.Item name="fee" rules={[{required:true}]}><InputNumber min={0} placeholder="月费（元）"/></Form.Item>
+      <Form.Item name="review_limit" rules={[{required:true}]}><InputNumber min={0} max={1000} placeholder="月审查份数"/></Form.Item>
+      <Form.Item name="page_limit" rules={[{required:true}]}><InputNumber min={0} max={2400} placeholder="月解析页数"/></Form.Item>
+      <Button type="primary" htmlType="submit" loading={action.loading}>保存新版本</Button>
+    </Form><p className="muted">已发布版本不可修改权益；调整价格或额度时请创建更高版本。</p></Card>
+    <Card title="套餐版本" className="table-wrap"><Table rowKey="id" dataSource={items} columns={[
+      {title:'套餐',dataIndex:'name'},{title:'版本',dataIndex:'version'},
+      {title:'月费',render:(_,item)=>`¥${item.fee}`},{title:'审查额度',dataIndex:'review_limit'},
+      {title:'解析页额度',dataIndex:'page_limit'},
+      {title:'状态',render:(_,item)=>item.active?<Tag color="green">可分配</Tag>:<Tag>已停用</Tag>},
+      {title:'操作',render:(_,item)=><Button onClick={()=>void action.execute(async()=>{await api('/admin/plans/'+item.id,'PATCH',{active:!item.active});await refresh();})}>{item.active?'停用':'启用'}</Button>}
+    ]}/></Card>
   </>;
 }
 
@@ -210,6 +388,7 @@ function LinkBox({link}:{link:string}) {
 
 function Firms(){
   const [items,setItems]=useState<Tenant[]>([]);
+  const [plans,setPlans]=useState<Plan[]>([]);
   const [expanded,setExpanded]=useState<Tenant>();
   const [members,setMembers]=useState<Member[]>([]);
   const [editing,setEditing]=useState<Tenant>();
@@ -218,7 +397,7 @@ function Firms(){
   const [form]=Form.useForm();
   const {message}=AntApp.useApp();
   const action=useAction();
-  const refresh=async()=>setItems(await api<Tenant[]>('/admin/tenants'));
+  const refresh=async()=>{const [tenants,planRows]=await Promise.all([api<Tenant[]>('/admin/tenants'),api<Plan[]>('/admin/plans')]);setItems(tenants);setPlans(planRows);};
   useEffect(()=>{void action.execute(refresh);},[]);
   return <><div className="page-head"><div><p className="eyebrow">平台管理</p><h1>试点律所</h1></div></div>
   <Card title="开通律所" className="toolbar"><Form form={form} layout="inline" onFinish={v=>action.execute(async()=>{
@@ -242,7 +421,16 @@ function Firms(){
   {deleting&&<Modal open title={'删除律所“'+deleting.name+'”？'} okText="确认删除" cancelText="取消" okButtonProps={{danger:true,loading:action.loading}} onCancel={()=>setDeleting(undefined)} onOk={()=>void action.execute(async()=>{await api('/admin/tenants/'+deleting.id,'DELETE');setDeleting(undefined);message.success('律所已删除');await refresh();})}>
     <p>该律所将立即从列表移除，所有成员无法继续登录。</p><p>合同原件和报告将提交删除任务，在线数据目标 24 小时内清理；费用与审计记录保留。</p>
   </Modal>}
-  {editing&&<Modal open title={'试点配置 · '+editing.name} onCancel={()=>setEditing(undefined)} footer={null}><Form layout="vertical" initialValues={editing} onFinish={v=>action.execute(async()=>{await api('/admin/tenants/'+editing.id,'PATCH',{...v,expires_at:v.expires_at||null});setEditing(undefined);await refresh();})}>
+  {editing&&<Modal open title={'试点配置 · '+editing.name} onCancel={()=>setEditing(undefined)} footer={null}><Form key={editing.id+String(editing.plan_id||'')} layout="vertical" initialValues={editing} onFinish={v=>action.execute(async()=>{
+  const {plan_id,...tenantValues}=v;
+  if(plan_id&&plan_id!==editing.plan_id){
+    const plan=plans.find(item=>item.id===plan_id);if(!plan)throw new Error('套餐不存在或已停用');
+    await api('/admin/tenants/'+editing.id+'/subscription','POST',{plan_id,period_start:new Date().toISOString().slice(0,10),period_end:tenantValues.expires_at||null});
+    tenantValues.fee=plan.fee;tenantValues.review_limit=plan.review_limit;tenantValues.page_limit=plan.page_limit;
+  }
+  await api('/admin/tenants/'+editing.id,'PATCH',{...tenantValues,expires_at:tenantValues.expires_at||null});setEditing(undefined);await refresh();
+  })}>
+  <Form.Item name="plan_id" label="套餐版本"><Select placeholder="保持当前试点配置" options={plans.filter(plan=>plan.active).map(plan=>({value:plan.id,label:`${plan.name} v${plan.version} · ¥${plan.fee}`}))}/></Form.Item>
   <Form.Item name="active" label="状态"><Select options={[{value:true,label:'开通'},{value:false,label:'暂停'}]}/></Form.Item>
   <Form.Item name="review_limit" label="月审查份数"><InputNumber min={0} max={1000}/></Form.Item>
   <Form.Item name="page_limit" label="月解析页数"><InputNumber min={0} max={2400}/></Form.Item>
@@ -363,6 +551,8 @@ function Dashboard({user,onLogout}:{user:User;onLogout:()=>void}){
   const [tab,setTab]=useState(admin?'firms':'reviews');
   const [id,setId]=useState<string>();
   const [create,setCreate]=useState(false);
+  const [batchCreate,setBatchCreate]=useState(false);
+  const [batchReload,setBatchReload]=useState(0);
   const [prior,setPrior]=useState<Review>();
   const [items,setItems]=useState<Review[]>([]);
   const [usage,setUsage]=useState<(Usage&{review_limit:number;page_limit:number})>();
@@ -378,18 +568,21 @@ function Dashboard({user,onLogout}:{user:User;onLogout:()=>void}){
     setItems(await api<Review[]>('/reviews'+(params.size?'?'+params.toString():'')));
     if(user.tenant_admin){setUsage(await api('/quota'));setMembers(await api<Member[]>('/members'));}
   });}},[tab,id,filter,createdBy,createdFrom,createdTo]);
-  const menu=admin?[['firms','试点律所',<TeamOutlined/>],['ledger','解析台账',<FileSearchOutlined/>],['audit','操作审计',<AuditOutlined/>]]:
-    [['reviews','合同审查',<FileSearchOutlined/>],['rules','知识与规则',<BookOutlined/>],...(user.tenant_admin?[['team','律所成员',<TeamOutlined/>],['audit','操作审计',<AuditOutlined/>]]:[])];
+  const menu=admin?[['firms','试点律所',<TeamOutlined/>],['plans','套餐管理',<BookOutlined/>],['ledger','解析台账',<FileSearchOutlined/>],['closures','注销申请',<DatabaseOutlined/>],['audit','操作审计',<AuditOutlined/>]]:
+    [['reviews','合同审查',<FileSearchOutlined/>],['rules','知识与规则',<BookOutlined/>],...(user.tenant_admin?[['team','律所成员',<TeamOutlined/>],['tenant-data','数据导出',<DatabaseOutlined/>],['audit','操作审计',<AuditOutlined/>]]:[])];
   return <div className="shell"><aside className="sidebar"><Brand/><nav className="nav">{menu.map(([key,label,icon])=><button key={String(key)} className={tab===key?'active':''} onClick={()=>{setTab(String(key));setId(undefined);}}>{icon}{label}</button>)}</nav></aside>
   <main className="main"><div className="topbar"><span className="muted small-text">{admin?'平台管理后台':'律所工作台'}</span><Space wrap><span>{user.email}</span><Button icon={<LogoutOutlined/>} type="text" onClick={()=>void action.execute(async()=>{await api('/auth/logout','POST');onLogout();})}>退出</Button></Space></div>
-    {tab==='firms'&&<Firms/>}{tab==='ledger'&&<ParserLedger/>}{tab==='team'&&<Team user={user}/>}
+    {tab==='firms'&&<Firms/>}{tab==='plans'&&<Plans/>}{tab==='ledger'&&<ParserLedger/>}{tab==='team'&&<Team user={user}/>}
     {tab==='rules'&&<Rules manage={user.tenant_admin}/>}
+    {tab==='tenant-data'&&<TenantData/>}
+    {tab==='closures'&&<ClosureRequests/>}
     {tab==='audit'&&<Audit/>}
     {tab==='reviews'&&(id?<Workspace id={id} user={user} onBack={()=>setId(undefined)} onNew={p=>{setPrior(p);setCreate(true);}}/>:<>
       <div className="page-head"><div><p className="eyebrow">律所工作台</p><h1>合同审查</h1><span className="muted">管理您的合同、风险建议和律师复核。</span></div>
-      <Button type="primary" icon={<PlusOutlined/>} onClick={()=>{setPrior(undefined);setCreate(true);}}>新建审查</Button></div>
+      <Space wrap><Button onClick={()=>setBatchCreate(true)}>批量上传</Button><Button type="primary" icon={<PlusOutlined/>} onClick={()=>{setPrior(undefined);setCreate(true);}}>新建审查</Button></Space></div>
       {usage&&<><div className="metrics"><Card className="metric"><span>已完成审查 / 月额度</span><strong>{usage.reviews} / {usage.review_limit}</strong></Card><Card className="metric"><span>处理中审查预占</span><strong>{usage.review_reserved}</strong></Card><Card className="metric"><span>已结算解析页 / 月额度</span><strong>{usage.pages} / {usage.page_limit}</strong></Card><Card className="metric"><span>解析页预占</span><strong>{usage.page_reserved}</strong></Card></div>
       {(usage.review_warning||usage.page_warning)&&<Alert type="warning" showIcon message="本月已用量加处理中预占达到提醒阈值"/>}</>}
+      <BatchList refreshKey={batchReload} onOpen={reviewId=>setId(reviewId)}/>
       <Card className="table-wrap" title="合同工作区" extra={<Space wrap>
         <Select allowClear placeholder="全部状态" value={filter} onChange={setFilter} style={{width:140}} options={Object.entries(labels).map(([value,label])=>({value,label}))}/>
         {user.tenant_admin&&<Select allowClear placeholder="全部创建人" value={createdBy} onChange={setCreatedBy} style={{width:190}} options={members.filter(m=>m.active).map(m=>({value:m.email,label:m.email}))}/>}
@@ -399,6 +592,7 @@ function Dashboard({user,onLogout}:{user:User;onLogout:()=>void}){
         <Table rowKey="id" dataSource={items} columns={[{title:'合同名称',render:(_,t)=><Button type="link" onClick={()=>setId(t.id)}>{t.title}</Button>},{title:'合同类型',render:(_,t)=>categories[t.category]},{title:'状态',render:(_,t)=><Status state={t.state}/>},{title:'创建时间',render:(_,t)=>fmt(t.created_at)}]}/>
       </Card></>)}
     {create&&<NewReview prior={prior} close={()=>setCreate(false)} created={value=>{setCreate(false);setId(value);}}/>}
+    {batchCreate&&<BatchUpload close={()=>setBatchCreate(false)} created={()=>setBatchReload(value=>value+1)}/>}
   </main></div>;
 }
 
